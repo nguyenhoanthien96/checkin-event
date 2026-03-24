@@ -1,0 +1,81 @@
+# --- QUY HOẠCH TỔNG THỂ ---
+ARG PHP_VERSION=php:8.2-fpm-alpine
+ARG USER_ID=1000
+ARG GROUP_ID=1000
+
+# STAGE 1: THE WORKSHOP (Khu xưởng đóng tàu)
+# Nơi này chấp nhận nặng nề, rác rưởi để nhào nặn ra các Extension
+FROM ${PHP_VERSION} AS builder
+
+# Cài đặt build-deps để biên dịch
+RUN apk add --no-cache --virtual .build-deps \
+    $PHPIZE_DEPS \
+    libpng-dev libzip-dev shadow linux-headers
+
+# Biên dịch Extensions
+RUN docker-php-ext-install pdo_mysql bcmath zip \
+    && pecl install redis && docker-php-ext-enable redis
+
+# Bí thuật soi "Vệ sĩ" (Runtime Dependencies)
+# Lệnh này sẽ tạo ra một file text chứa danh sách các thư viện .so thực sự cần thiết
+RUN runDeps="$( \
+    scanelf --needed --nobanner --format '%n#p' --recursive /usr/local/lib/php/extensions \
+        | tr ',' '\n' \
+        | sort -u \
+        | awk 'system("[ -e /usr/local/lib/" $1 " ]") == 0 { next } { print "so:" $1 }' \
+    )" && echo "$runDeps" > /tmp/runDeps
+
+# STAGE 2: THE LOGISTICS (Khu kho vận)
+# Chuyên trách việc kéo Vendor về
+FROM composer:latest AS vendor_builder
+
+WORKDIR /app
+COPY ./src/persistence-worker/composer.json ./
+RUN composer install --no-dev --no-interaction --no-scripts --prefer-dist --optimize-autoloader
+
+#RUN composer install
+#     --no-dev \                # Không cài thư viện dùng cho Testing/Dev
+#     --no-interaction \        # Không hỏi han gì lúc build
+#     --no-scripts \            # Không chạy các script tự động (tiết kiệm tài nguyên)
+#     --prefer-dist \           # Tải file nén thay vì clone git (giảm dung lượng)
+#     --optimize-autoloader     # Tối ưu Classmap để App chạy nhanh hơn
+
+# STAGE 3: THE FOUNDATION (Khu dân cư tinh khiết)
+# Đây là cái Móng chung cho cả Validator và Worker
+FROM ${PHP_VERSION} AS base_runtime
+ARG USER_ID
+ARG GROUP_ID
+
+# Chỉ cài những "Vệ sĩ" tối thiểu từ danh sách đã soi ở Stage 1
+COPY --from=builder /tmp/runDeps /tmp/runDeps
+RUN apk add --no-cache --virtual .runtime-deps $(cat /tmp/runDeps) \
+    && apk add --no-cache shadow \
+    && groupmod -g ${GROUP_ID} www-data \
+    && usermod -u ${USER_ID} -g ${GROUP_ID} www-data \
+    && rm /tmp/runDeps
+
+# Copy các Extension đã build xong sang
+COPY --from=builder /usr/local/lib/php/extensions /usr/local/lib/php/extensions
+COPY --from=builder /usr/local/etc/php/conf.d /usr/local/etc/php/conf.d
+
+WORKDIR /var/www/html
+RUN chown -R www-data:www-data /var/www/html
+
+# STAGE 4: VALIDATOR (Toà nhà văn phòng)
+FROM base_runtime AS validator
+COPY --chown=www-data:www-data ./php/fpm-tuned.conf /usr/local/etc/php-fpm.d/zz-docker.conf
+USER www-data
+CMD ["php-fpm"]
+
+# STAGE 5: WORKER (Khu xưởng sản xuất)
+FROM base_runtime AS worker
+# Chỉ cài supervisor ở đây để Validator không bị dính rác Python
+RUN apk add --no-cache supervisor \
+    && mkdir -p /var/log/supervisor /var/run/supervisor \
+    && chown -R www-data:www-data /var/log/supervisor /var/run/supervisor
+    
+COPY --from=vendor_builder --chown=www-data:www-data /app/vendor /var/www/html/vendor
+COPY --chown=www-data:www-data ./php/worker.conf /etc/supervisor/conf.d/worker.conf
+
+USER root
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/conf.d/worker.conf"]

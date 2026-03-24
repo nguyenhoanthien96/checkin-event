@@ -1,0 +1,17 @@
+compose.yml
+.dockerignore
+
+# Triệt hạ rác Laravel (Đây là nguyên nhân chính gây nặng image)
+**/node_modules/
+**/tests/
+**/storage/logs/*.log
+**/.env
+**/.phpunit.result.cache
+
+# Loại bỏ lịch sử Git (Cực kỳ nặng nếu project lâu đời)
+**/.git/
+**/.gitignore
+
+# Loại bỏ file rác của hệ điều hành
+.DS_Store
+Thumbs.db

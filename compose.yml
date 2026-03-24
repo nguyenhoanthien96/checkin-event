@@ -1,0 +1,137 @@
+services:
+  # 1. Request Gateway (Nginx) - Bảo vệ cổng chào
+  gateway:
+    image: nginx:alpine
+    container_name: checkin_gateway
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'        # Trần tối đa 1 luồng
+          memory: 512M       # Trần tối đa 512MB
+        reservations:
+          cpus: '0.25'       # Cam kết tối thiểu 25% của 1 luồng
+          memory: 128M       # Cam kết tối thiểu 128MB RAM
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d/checkin.conf:/etc/nginx/conf.d/checkin.conf:ro
+      - ./src/validator:/var/www/html
+      - php_socket:/var/run/php
+    ports:
+      - "8089:80"  # <--- THÊM DÒNG NÀY: Mở cửa từ Windows (80) vào Nginx (80)
+    depends_on:
+      validator:
+        condition: service_healthy # Gateway sẽ chạy sau Validator
+
+  # 2. Check-in Validator (PHP-FPM) - Tiếp tân chính
+  validator:
+    build:
+      context: .
+      dockerfile: php/Dockerfile_v2
+      target: validator
+      args:
+        USER_ID: ${UID:-1000}    # Lấy biến môi trường UID từ máy Ní, mặc định là 1000
+        GROUP_ID: ${GID:-1000}   # Lấy biến môi trường GID từ máy Ní, mặc định là 1000
+    container_name: checkin_validator
+    deploy:
+      resources:
+        limits:
+          cpus: '4.0'       # Không cho lấn sang 4 luồng của OS/DB
+          memory: 2048M     # Không lấn RAM của Master Vault
+        reservations:
+          cpus: '2.0'       # Lúc nào cũng chừa sẵn 2 luồng tiếp khách
+          memory: 1024M     # Lúc nào cũng chừa sẵn 1GB RAM
+    volumes:
+      - php_socket:/var/run/php
+      - redis_socket:/var/run/redis
+      - ./php/www.conf:/usr/local/etc/php-fpm.d/www.conf:ro
+      - ./php/opcache.ini:/usr/local/etc/php/conf.d/99-opcache.ini:ro
+      - ./src/validator:/var/www/html
+    healthcheck:
+      test: ["CMD", "ls", "/var/run/php/php-fpm.sock"] # Kiểm tra xem socket đã đẻ chưa
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # 3. Hot Stream Buffer (Redis) - Ghi sổ nhanh
+  buffer:
+    image: redis:7-alpine
+    container_name: checkin_buffer
+    # command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    # CHIÊU ĐỘC: Tạo thư mục, cấp quyền, rồi mới chạy Redis
+    command: >
+      sh -c "mkdir -p /var/run/redis && 
+             chown -R redis:redis /var/run/redis && 
+             redis-server /usr/local/etc/redis/redis.conf"
+    sysctls:
+      net.core.somaxconn: 65535
+    privileged: true
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'        # Redis chủ yếu chạy đơn luồng
+          memory: 1536M      # Trần tối đa 1.5GB
+        reservations:
+          cpus: '0.1'        # Cam kết tối thiểu 10% luồng
+          memory: 512M       # Cam kết tối thiểu 512MB RAM
+    volumes:
+      # Mapping file cấu hình vào đúng chỗ
+      - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      # Mapping socket để PHP thò tay vào được
+      - redis_socket:/var/run/redis
+      # Lưu data bền vững
+      - redis_data:/data
+
+  # 4. Persistence Worker (PHP CLI) - Tay đấm gom lô
+  persistence_worker:
+    build:
+      context: .
+      dockerfile: php/Dockerfile_v2
+      target: worker
+      args:
+        USER_ID: ${UID:-1000}    # Lấy biến môi trường UID từ máy Ní, mặc định là 1000
+        GROUP_ID: ${GID:-1000}   # Lấy biến môi trường GID từ máy Ní, mặc định là 1000
+    container_name: checkin_worker
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'        # Trần tối đa 0.5 luồng
+          memory: 512M       # Trần tối đa 512MB
+        reservations:
+          cpus: '0.1'
+          memory: 128M
+    volumes:
+      - ./src/persistence-worker:/var/www/html
+      - ./php/worker-opcache.ini:/usr/local/etc/php/conf.d/99-opcache.ini:ro
+      - ./php/worker.conf:/etc/supervisor/conf.d/worker.conf:ro
+      - redis_socket:/var/run/redis
+    depends_on:
+      - buffer
+      - vault
+
+  # 5. Master Vault (MySQL) - Tổng kho lưu trữ
+  vault:
+    image: mysql:8.0
+    container_name: checkin_vault
+    command: --defaults-file=/etc/mysql/conf.d/my.cnf
+    environment:
+      - MYSQL_ROOT_PASSWORD=123456
+      - MYSQL_DATABASE=checkin_db
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'        # Trần tối đa 1 luồng để tránh treo OS
+          memory: 7168M      # Khóa chặt ở 7GB
+        reservations:
+          cpus: '0.5'        # Cam kết tối thiểu 0.5 luồng để ghi dữ liệu
+          memory: 4096M      # Cam kết tối thiểu 4GB cho Buffer Pool
+    ports:
+      - "33060:3306"  # <--- THÊM DÒNG NÀY: Mở cửa từ Windows (80) vào Nginx (80)
+    volumes:
+      - ./mysql/my.cnf:/etc/mysql/conf.d/my.cnf:ro
+      - mysql_data:/var/lib/mysql
+
+volumes:
+  php_socket:
+  redis_socket:
+  mysql_data:
+  redis_data:
